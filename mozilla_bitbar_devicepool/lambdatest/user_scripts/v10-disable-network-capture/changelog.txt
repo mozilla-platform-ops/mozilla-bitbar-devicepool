@@ -8,3 +8,4 @@ v2: changes include:
 v8: disable scrcpy video recording (video: false). Based on v5.
 v9: also disable scrcpy live video streaming (liveVideo: false) in addition to video. Based on v8.
 v10: disable HyperExecute network capture and logging (network: false, networkLog: false) for Bug 2039991. Based on v9.
+    - upgrade Mercurial to 7.2.6 (RELOPS-2701)
