@@ -18,6 +18,22 @@ When a phone model name is supplied, every matching physical device must be
 active before `--wait` exits. `--no-tui` (and non-interactive terminals) emits
 one compact status line for each API refresh instead.
 
+## Report Docker host placement
+
+Load your LambdaTest credentials before running the command.
+
+```shell
+poetry run lt_docker_host_report
+poetry run lt_docker_host_report --host 10.146.2.47
+poetry run lt_docker_host_report --json
+```
+
+The report matches each phone's serial to `HOST_IP` in its recent Taskcluster
+logs. It checks earlier runs when the latest log lacks placement evidence,
+includes the evidence links and timestamps, and flags missing or conflicting
+placements. LambdaTest device state and Taskcluster quarantine expiry are
+reported as of the scan.
+
 ## Pass environment variables to `lt_run_cmd` scripts
 
 Use repeatable `--env NAME=VALUE` arguments to make values available to a
