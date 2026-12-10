@@ -79,6 +79,38 @@ def test_uses_previous_run_when_current_run_has_no_host(monkeypatch):
     assert unknown["host"] is None
 
 
+def test_old_pool_run_stays_historical_when_configured_pool_lookup_fails(monkeypatch):
+    old_run = {
+        "url": "https://example.org/tasks/old/runs/0",
+        "host": "10.146.2.47",
+        "state": "completed",
+        "started": "2026-12-10T08:00:00Z",
+    }
+    old_worker = {"workerGroup": "lambda", "workerId": "phone"}
+    tc = Mock()
+    tc.get_workers.side_effect = [report.TaskclusterFailure("unavailable"), [old_worker]]
+    inspect_worker = Mock(return_value={"pool": "proj-autophone/old-pool", "runs": [old_run]})
+    monkeypatch.setattr(report, "inspect_worker", inspect_worker)
+    config = {
+        "projects": {
+            "old": {"TC_WORKER_TYPE": "old-pool"},
+            "new": {"TC_WORKER_TYPE": "new-pool"},
+        },
+        "device_groups": {"new": ["phone"]},
+    }
+
+    result = report.build_report(config, {"A55": {"phone": "active"}}, tc)
+
+    inspect_worker.assert_called_once_with("old-pool", old_worker)
+    assert result["pool_errors"] == {"new-pool": "TaskclusterFailure"}
+    assert result["host_counts"] == {}
+    assert result["unverified_count"] == 1
+    (phone,) = result["phones"]
+    assert phone["host"] is None
+    assert phone["host_evidence"] == [old_run]
+    assert phone["placement_issue"] == "Host evidence only from outside the configured pools"
+
+
 def test_default_report_groups_all_hosts_and_keeps_unverified_phones(capsys):
     run = {"url": "https://example.org/task", "state": "running", "started": "2026-12-10T08:00:00Z"}
     sample = {
@@ -121,7 +153,8 @@ def test_default_report_groups_all_hosts_and_keeps_unverified_phones(capsys):
 
 
 @pytest.mark.parametrize("flag", [None, "--stdout", "--json"])
-def test_cli_output_destinations(flag, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("incomplete_reason", [None, "HTTP 503"])
+def test_cli_output_destinations(flag, incomplete_reason, monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LT_USERNAME", "user")
     monkeypatch.setenv("LT_ACCESS_KEY", "key")
@@ -129,7 +162,7 @@ def test_cli_output_destinations(flag, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(report, "ConfigurationLt", Mock())
     monkeypatch.setattr(report, "TaskclusterClient", Mock())
     status = Mock()
-    status.get_running_job_scan.return_value = {"data": [], "incomplete_reason": None}
+    status.get_running_job_scan.return_value = {"data": [], "incomplete_reason": incomplete_reason}
     monkeypatch.setattr(report, "Status", Mock(return_value=status))
     sample = {
         "as_of": "2026-12-10T09:00:00+00:00",
@@ -145,16 +178,23 @@ def test_cli_output_destinations(flag, monkeypatch, tmp_path, capsys):
         existing = tmp_path / "lt-docker-hosts-20261210T090000Z.md"
         existing.write_text("Earlier report", encoding="utf-8")
 
-    assert report.main() == 0
+    assert report.main() == (1 if incomplete_reason else 0)
     stdout = capsys.readouterr().out
     if flag is None:
         saved = tmp_path / "lt-docker-hosts-20261210T090000Z-2.md"
         assert stdout == f"Saved Markdown report to {saved}\n"
-        assert saved.read_text(encoding="utf-8").startswith("# LambdaTest Docker host report\n")
+        markdown = saved.read_text(encoding="utf-8")
         assert existing.read_text(encoding="utf-8") == "Earlier report"
+    elif flag == "--json":
+        assert list(tmp_path.iterdir()) == []
+        data = json.loads(stdout)
+        assert data["as_of"] == sample["as_of"]
+        assert data["running_jobs_incomplete_reason"] == incomplete_reason
+        return
     else:
         assert list(tmp_path.iterdir()) == []
-        if flag == "--json":
-            assert json.loads(stdout)["as_of"] == sample["as_of"]
-        else:
-            assert stdout.startswith("# LambdaTest Docker host report\n")
+        markdown = stdout
+
+    assert markdown.startswith("# LambdaTest Docker host report\n")
+    if incomplete_reason:
+        assert f"HyperExecute scan incomplete ({incomplete_reason})" in markdown

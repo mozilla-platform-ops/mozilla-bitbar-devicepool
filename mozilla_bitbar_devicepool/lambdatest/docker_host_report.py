@@ -136,18 +136,31 @@ def build_report(config, inventory, tc):
 
     counts = Counter()
     for phone in phones.values():
+        configured_worker_pools = {
+            f"{PROVISIONER}/{worker_type}"
+            for project in phone.get("configured_pools", [])
+            if (worker_type := config["projects"].get(project, {}).get("TC_WORKER_TYPE"))
+        }
         runs = [run for worker in phone["workers"] for run in worker["runs"]]
         runs.sort(key=lambda run: run.get("started") or "", reverse=True)
         evidence = [run for run in runs if run["host"]]
         hosts = {run["host"] for run in evidence}
         conflicting = len(hosts) > 1 or any(run.get("issue") == CONFLICTING_LOG_HOSTS for run in runs)
+        has_current_pool_evidence = not configured_worker_pools or any(
+            run["host"]
+            for worker in phone["workers"]
+            if worker["pool"] in configured_worker_pools
+            for run in worker["runs"]
+        )
         phone["latest_run"] = next((run for run in runs if "state" in run), None)
         phone["host_evidence"] = evidence
-        phone["host"] = evidence[0]["host"] if evidence and not conflicting else None
+        phone["host"] = evidence[0]["host"] if evidence and has_current_pool_evidence and not conflicting else None
         if phone["host"]:
             counts[phone["host"]] += 1
         elif conflicting:
             phone["placement_issue"] = "Conflicting host IPs in recent run logs"
+        elif evidence and not has_current_pool_evidence:
+            phone["placement_issue"] = "Host evidence only from outside the configured pools"
         elif not phone["workers"]:
             phone["placement_issue"] = "No worker record in the listed pools"
         else:
@@ -330,7 +343,7 @@ def main():
         except OSError as error:
             raise SystemExit(f"Could not save the Markdown report: {error}") from error
         print(f"Saved Markdown report to {path}")
-    return int(bool(report["pool_errors"]))
+    return int(bool(report["pool_errors"] or report["running_jobs_incomplete_reason"]))
 
 
 if __name__ == "__main__":
