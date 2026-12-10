@@ -5,7 +5,7 @@ import ipaddress
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -15,6 +15,7 @@ from taskcluster.exceptions import TaskclusterFailure
 
 from mozilla_bitbar_devicepool.configuration_lt import ConfigurationLt
 from mozilla_bitbar_devicepool.lambdatest.status import Status, StatusDataUnavailable
+from mozilla_bitbar_devicepool.lambdatest.util import get_device_from_job_labels, string_list_to_list
 from mozilla_bitbar_devicepool.taskcluster_client import ROOT_URL, TaskclusterClient
 
 PROVISIONER = "proj-autophone"
@@ -158,38 +159,118 @@ def build_report(config, inventory, tc):
     }
 
 
+def add_running_jobs(report, scan):
+    phones = {phone["serial"]: phone for phone in report["phones"]}
+    for phone in phones.values():
+        phone["running_jobs"] = []
+    for job in scan["data"]:
+        serial = get_device_from_job_labels(string_list_to_list(job.get("job_label")), known_device_ids=phones)
+        if serial and job.get("job_number") is not None:
+            phones[serial]["running_jobs"].append(job["job_number"])
+    report["running_jobs_incomplete_reason"] = scan["incomplete_reason"]
+
+
+def run_link(run, label):
+    return f"[{label}]({run['url']})"
+
+
+def quarantine_label(until, snapshot):
+    if not until:
+        return "Unset"
+    expires = datetime.fromisoformat(until.replace("Z", "+00:00"))
+    state = "Active until" if expires > snapshot else "Expired"
+    return f"{state} {expires:%Y-%m-%d %H:%M UTC}"
+
+
 def print_report(report):
-    print(f"LambdaTest Docker hosts at {report['as_of']}")
-    print(
-        f"{report['inventory_count']} phones in LambdaTest inventory, "
-        f"{sum(report['host_counts'].values())} mapped, {report['unverified_count']} unverified (live or configured)"
-    )
-    for host, count in report["host_counts"].items():
-        print(f"  {host:15} {count:3} phones")
-    for pool, error in report["pool_errors"].items():
-        print(f"  Taskcluster pool {pool} could not be listed ({error})")
-    if report.get("host_filter"):
-        print(f"\nPhone details for {report['host_filter']} ({len(report['phones'])} mapped)")
+    snapshot = datetime.fromisoformat(report["as_of"])
+    groups = defaultdict(list)
     for phone in report["phones"]:
-        host = phone["host"] or "unverified"
-        lt_state = phone["lt_state"] or "missing from inventory"
-        run = phone["latest_run"] or {}
-        print(f"\n{host:15} {phone['serial']:18} LT {lt_state}, latest TC run {run.get('state', 'unknown')}")
+        groups[phone["host"]].append(phone)
+
+    print("# LambdaTest Docker host report")
+    print(
+        f"\n{snapshot:%Y-%m-%d %H:%M UTC} · **{report['inventory_count']} phones in LambdaTest** · "
+        f"**{sum(report['host_counts'].values())} mapped across {len(report['host_counts'])} hosts** · "
+        f"**{report['unverified_count']} unverified**"
+    )
+    print("\nPlacement links point to runs that recorded both the phone serial and `HOST_IP`.")
+    for pool, error in report["pool_errors"].items():
+        print(f"\nTaskcluster pool `{pool}` could not be listed ({error}).")
+    if report["running_jobs_incomplete_reason"]:
+        print(
+            f"\nHyperExecute scan incomplete ({report['running_jobs_incomplete_reason']}). "
+            "A dash means the scan returned no matching job."
+        )
+
+    hosts = [report["host_filter"]] if report.get("host_filter") else report["host_counts"]
+    for host in hosts:
+        phones = groups[host]
+        states = Counter(phone["lt_state"] or "missing from inventory" for phone in phones)
+        print(f"\n## `{host}` · {len(phones)} {'phone' if len(phones) == 1 else 'phones'}")
+        if not phones:
+            continue
+        print("\n" + ", ".join(f"{count} {state}" for state, count in sorted(states.items())))
+        print_phone_table(phones, snapshot)
+
+    if groups[None]:
+        unverified = sorted(groups[None], key=lambda phone: (phone.get("configured_pools", []), phone["serial"]))
+        print(f"\n## Unverified placement · {len(unverified)} phones")
+        print_phone_table(unverified, snapshot, show_issue=True)
+
+
+def print_phone_table(phones, snapshot, *, show_issue=False):
+    scopes = sorted({f"`{worker['pool']}` / `{worker['group']}`" for phone in phones for worker in phone["workers"]})
+    if scopes:
+        print("\nTaskcluster pool / worker group " + ", ".join(scopes))
+
+    columns = [
+        "Phone / worker ID",
+        "LambdaTest",
+        "Latest Taskcluster run",
+        "Running HyperExecute jobs",
+        "Quarantine",
+        "Host evidence (UTC)",
+    ]
+    if show_issue:
+        columns.extend(("Configured pools", "Placement issue"))
+    print("\n| " + " | ".join(columns) + " |")
+    print("| " + " | ".join(["---"] * len(columns)) + " |")
+    for phone in phones:
+        run = phone["latest_run"]
+        jobs = ", ".join(str(number) for number in phone["running_jobs"])
+        quarantines = []
         for worker in phone["workers"]:
-            print(f"  {worker['pool']} / {worker['group']}   quarantine until {worker['quarantine_until'] or 'unset'}")
-        if phone["host_evidence"]:
-            for evidence in phone["host_evidence"]:
-                print(f"  {evidence['host']:15} {evidence['started']}  {evidence['url']}")
-        if phone.get("placement_issue"):
-            pools = ", ".join(phone.get("configured_pools", []))
-            label = f" ({pools})" if pools else ""
-            print(f"  {phone['placement_issue']}{label}")
+            quarantine = quarantine_label(worker["quarantine_until"], snapshot)
+            if len(scopes) > 1:
+                quarantine = f"`{worker['pool']}` / `{worker['group']}` {quarantine}"
+            quarantines.append(quarantine)
+        evidence = []
+        for observed in phone["host_evidence"]:
+            started = observed["started"]
+            label = datetime.fromisoformat(started.replace("Z", "+00:00")).strftime("%b %d %H:%M") if started else "run"
+            if show_issue:
+                label = f"{observed['host']} {label}"
+            evidence.append(run_link(observed, label))
+        row = [
+            f"`{phone['serial']}`",
+            phone["lt_state"] or "Missing from inventory",
+            run_link(run, run["state"]) if run else "—",
+            jobs or "—",
+            "<br>".join(quarantines) or "—",
+            " · ".join(evidence) or "—",
+        ]
+        if show_issue:
+            row.extend((", ".join(phone.get("configured_pools", [])) or "—", phone["placement_issue"]))
+        print("| " + " | ".join(row) + " |")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="LambdaTest YAML config path")
-    parser.add_argument("--host", type=ipaddress.IPv4Address, help="Show phone details for this Docker host")
+    parser.add_argument(
+        "--host", type=ipaddress.IPv4Address, help="Limit phone details to one host (default: all hosts)"
+    )
     parser.add_argument("--json", action="store_true", help="Write the report as JSON")
     args = parser.parse_args()
 
@@ -200,11 +281,13 @@ def main():
     # This reporting command only needs the YAML and read-only APIs.
     config = ConfigurationLt(ci_mode_envvars=True, lightweight=True, quiet=True)
     config.configure(config_path=args.config)
+    status = Status(username, access_key)
     try:
-        inventory = Status(username, access_key).get_device_list(require_inventory=True)
+        inventory = status.get_device_list(require_inventory=True)
     except StatusDataUnavailable as error:
         raise SystemExit(str(error)) from error
     report = build_report(config.get_config(), inventory, TaskclusterClient())
+    add_running_jobs(report, status.get_running_job_scan())
     if args.host:
         report["host_filter"] = str(args.host)
         report["phones"] = [phone for phone in report["phones"] if phone["host"] == report["host_filter"]]

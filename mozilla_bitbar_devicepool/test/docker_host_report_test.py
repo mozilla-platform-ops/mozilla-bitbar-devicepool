@@ -75,3 +75,44 @@ def test_uses_previous_run_when_current_run_has_no_host(monkeypatch):
     assert phone["latest_run"]["url"].endswith("/new/runs/1")
     assert phone["host_evidence"][0]["url"].endswith("/old/runs/0")
     assert unknown["host"] is None
+
+
+def test_default_report_groups_all_hosts_and_keeps_unverified_phones(capsys):
+    run = {"url": "https://example.org/task", "state": "running", "started": "2026-12-10T08:00:00Z"}
+    sample = {
+        "as_of": "2026-12-10T09:00:00+00:00",
+        "host_counts": {"10.146.2.47": 2, "10.146.2.48": 1},
+        "inventory_count": 4,
+        "unverified_count": 1,
+        "pool_errors": {},
+        "phones": [
+            {
+                "serial": serial,
+                "host": host,
+                "lt_state": "busy",
+                "latest_run": run,
+                "host_evidence": [run] if host else [],
+                "workers": [],
+                "configured_pools": ["perf"],
+                "placement_issue": "No matching host IP",
+            }
+            for serial, host in [
+                ("A48", "10.146.2.48"),
+                ("B47", "10.146.2.47"),
+                ("C48", None),
+                ("D47", "10.146.2.47"),
+            ]
+        ],
+    }
+    report.add_running_jobs(
+        sample,
+        {"data": [{"job_label": '["tcdp","perf","B47"]', "job_number": 123}], "incomplete_reason": "cursor stalled"},
+    )
+    report.print_report(sample)
+    output = capsys.readouterr().out
+    assert output.index("## `10.146.2.47`") < output.index("`B47`") < output.index("`D47`")
+    assert output.index("`D47`") < output.index("## `10.146.2.48`") < output.index("`A48`")
+    assert output.index("## Unverified placement") < output.index("`C48`")
+    assert "| `B47` | busy | [running](https://example.org/task) | 123 |" in output
+    assert "No matching host IP" in output
+    assert "HyperExecute scan incomplete (cursor stalled)" in output
