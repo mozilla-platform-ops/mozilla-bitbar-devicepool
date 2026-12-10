@@ -24,6 +24,7 @@ Load your LambdaTest credentials before running the command.
 
 ```shell
 poetry run lt_docker_host_report
+poetry run lt_docker_host_report --stdout
 poetry run lt_docker_host_report --json
 ```
 
@@ -31,7 +32,10 @@ The report shows every Docker host by default. Each host has a table listing
 its phones, LambdaTest state, latest Taskcluster run, running HyperExecute job
 numbers, quarantine expiry, and links to placement evidence. Phones without a
 verified host appear at the end. The command checks earlier runs when the
-latest log lacks placement evidence. The default output is Markdown.
+latest log lacks placement evidence. By default, the command saves a file
+like `lt-docker-hosts-20261210T093900Z.md` in the current directory and prints
+its path. The timestamp is UTC. Use `--stdout` for Markdown on standard output
+or `--json` for JSON on standard output.
 
 ## Pass environment variables to `lt_run_cmd` scripts
 

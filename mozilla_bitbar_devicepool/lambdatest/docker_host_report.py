@@ -8,6 +8,10 @@ import re
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
+from io import StringIO
+from itertools import count
+from pathlib import Path
 
 import requests
 import taskcluster
@@ -182,23 +186,24 @@ def quarantine_label(until, snapshot):
     return f"{state} {expires:%Y-%m-%d %H:%M UTC}"
 
 
-def print_report(report):
+def print_report(report, *, stream=None):
     snapshot = datetime.fromisoformat(report["as_of"])
+    write_line = partial(print, file=stream)
     groups = defaultdict(list)
     for phone in report["phones"]:
         groups[phone["host"]].append(phone)
 
-    print("# LambdaTest Docker host report")
-    print(
+    write_line("# LambdaTest Docker host report")
+    write_line(
         f"\n{snapshot:%Y-%m-%d %H:%M UTC} · **{report['inventory_count']} phones in LambdaTest** · "
         f"**{sum(report['host_counts'].values())} mapped across {len(report['host_counts'])} hosts** · "
         f"**{report['unverified_count']} unverified**"
     )
-    print("\nPlacement links point to runs that recorded both the phone serial and `HOST_IP`.")
+    write_line("\nPlacement links point to runs that recorded both the phone serial and `HOST_IP`.")
     for pool, error in report["pool_errors"].items():
-        print(f"\nTaskcluster pool `{pool}` could not be listed ({error}).")
+        write_line(f"\nTaskcluster pool `{pool}` could not be listed ({error}).")
     if report["running_jobs_incomplete_reason"]:
-        print(
+        write_line(
             f"\nHyperExecute scan incomplete ({report['running_jobs_incomplete_reason']}). "
             "A dash means the scan returned no matching job."
         )
@@ -207,22 +212,22 @@ def print_report(report):
     for host in hosts:
         phones = groups[host]
         states = Counter(phone["lt_state"] or "missing from inventory" for phone in phones)
-        print(f"\n## `{host}` · {len(phones)} {'phone' if len(phones) == 1 else 'phones'}")
+        write_line(f"\n## `{host}` · {len(phones)} {'phone' if len(phones) == 1 else 'phones'}")
         if not phones:
             continue
-        print("\n" + ", ".join(f"{count} {state}" for state, count in sorted(states.items())))
-        print_phone_table(phones, snapshot)
+        write_line("\n" + ", ".join(f"{count} {state}" for state, count in sorted(states.items())))
+        print_phone_table(phones, snapshot, write_line)
 
     if groups[None]:
         unverified = sorted(groups[None], key=lambda phone: (phone.get("configured_pools", []), phone["serial"]))
-        print(f"\n## Unverified placement · {len(unverified)} phones")
-        print_phone_table(unverified, snapshot, show_issue=True)
+        write_line(f"\n## Unverified placement · {len(unverified)} phones")
+        print_phone_table(unverified, snapshot, write_line, show_issue=True)
 
 
-def print_phone_table(phones, snapshot, *, show_issue=False):
+def print_phone_table(phones, snapshot, write_line, *, show_issue=False):
     scopes = sorted({f"`{worker['pool']}` / `{worker['group']}`" for phone in phones for worker in phone["workers"]})
     if scopes:
-        print("\nTaskcluster pool / worker group " + ", ".join(scopes))
+        write_line("\nTaskcluster pool / worker group " + ", ".join(scopes))
 
     columns = [
         "Phone / worker ID",
@@ -234,8 +239,8 @@ def print_phone_table(phones, snapshot, *, show_issue=False):
     ]
     if show_issue:
         columns.extend(("Configured pools", "Placement issue"))
-    print("\n| " + " | ".join(columns) + " |")
-    print("| " + " | ".join(["---"] * len(columns)) + " |")
+    write_line("\n| " + " | ".join(columns) + " |")
+    write_line("| " + " | ".join(["---"] * len(columns)) + " |")
     for phone in phones:
         run = phone["latest_run"]
         jobs = ", ".join(str(number) for number in phone["running_jobs"])
@@ -262,7 +267,29 @@ def print_phone_table(phones, snapshot, *, show_issue=False):
         ]
         if show_issue:
             row.extend((", ".join(phone.get("configured_pools", [])) or "—", phone["placement_issue"]))
-        print("| " + " | ".join(row) + " |")
+        write_line("| " + " | ".join(row) + " |")
+
+
+def save_report(report):
+    snapshot = datetime.fromisoformat(report["as_of"]).astimezone(timezone.utc)
+    stem = f"lt-docker-hosts-{snapshot:%Y%m%dT%H%M%SZ}"
+    markdown = StringIO()
+    print_report(report, stream=markdown)
+    directory = Path.cwd()
+    for number in count(1):
+        suffix = "" if number == 1 else f"-{number}"
+        path = directory / f"{stem}{suffix}.md"
+        try:
+            output = path.open("x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        try:
+            with output:
+                output.write(markdown.getvalue())
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+        return path
 
 
 def main():
@@ -271,7 +298,9 @@ def main():
     parser.add_argument(
         "--host", type=ipaddress.IPv4Address, help="Limit phone details to one host (default: all hosts)"
     )
-    parser.add_argument("--json", action="store_true", help="Write the report as JSON")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--stdout", action="store_true", help="Print Markdown instead of saving a timestamped file")
+    output.add_argument("--json", action="store_true", help="Print the report as JSON")
     args = parser.parse_args()
 
     username, access_key = os.environ.get("LT_USERNAME"), os.environ.get("LT_ACCESS_KEY")
@@ -293,8 +322,14 @@ def main():
         report["phones"] = [phone for phone in report["phones"] if phone["host"] == report["host_filter"]]
     if args.json:
         print(json.dumps(report, indent=2))
-    else:
+    elif args.stdout:
         print_report(report)
+    else:
+        try:
+            path = save_report(report)
+        except OSError as error:
+            raise SystemExit(f"Could not save the Markdown report: {error}") from error
+        print(f"Saved Markdown report to {path}")
     return int(bool(report["pool_errors"]))
 
 

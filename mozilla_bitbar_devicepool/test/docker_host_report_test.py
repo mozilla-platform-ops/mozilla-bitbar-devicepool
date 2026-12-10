@@ -1,3 +1,5 @@
+import json
+import sys
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -116,3 +118,43 @@ def test_default_report_groups_all_hosts_and_keeps_unverified_phones(capsys):
     assert "| `B47` | busy | [running](https://example.org/task) | 123 |" in output
     assert "No matching host IP" in output
     assert "HyperExecute scan incomplete (cursor stalled)" in output
+
+
+@pytest.mark.parametrize("flag", [None, "--stdout", "--json"])
+def test_cli_output_destinations(flag, monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LT_USERNAME", "user")
+    monkeypatch.setenv("LT_ACCESS_KEY", "key")
+    monkeypatch.setattr(sys, "argv", ["lt_docker_host_report", *([flag] if flag else [])])
+    monkeypatch.setattr(report, "ConfigurationLt", Mock())
+    monkeypatch.setattr(report, "TaskclusterClient", Mock())
+    status = Mock()
+    status.get_running_job_scan.return_value = {"data": [], "incomplete_reason": None}
+    monkeypatch.setattr(report, "Status", Mock(return_value=status))
+    sample = {
+        "as_of": "2026-12-10T09:00:00+00:00",
+        "host_counts": {},
+        "inventory_count": 0,
+        "unverified_count": 0,
+        "pool_errors": {},
+        "phones": [],
+    }
+    monkeypatch.setattr(report, "build_report", Mock(return_value=sample))
+
+    if flag is None:
+        existing = tmp_path / "lt-docker-hosts-20261210T090000Z.md"
+        existing.write_text("Earlier report", encoding="utf-8")
+
+    assert report.main() == 0
+    stdout = capsys.readouterr().out
+    if flag is None:
+        saved = tmp_path / "lt-docker-hosts-20261210T090000Z-2.md"
+        assert stdout == f"Saved Markdown report to {saved}\n"
+        assert saved.read_text(encoding="utf-8").startswith("# LambdaTest Docker host report\n")
+        assert existing.read_text(encoding="utf-8") == "Earlier report"
+    else:
+        assert list(tmp_path.iterdir()) == []
+        if flag == "--json":
+            assert json.loads(stdout)["as_of"] == sample["as_of"]
+        else:
+            assert stdout.startswith("# LambdaTest Docker host report\n")
