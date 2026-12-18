@@ -163,3 +163,69 @@ Ordered by complexity and date implemented.
 4. (CURRENTLY IMPLEMENTED) starts multiple jobs, --no-track, background, targets single device (device_type-os_version and udid)
   - need to track specific free devices in app
   - enables creation of multiple device pools per device type
+# Idle pool wake-up (experimental)
+
+`poetry run mld-wakeup` opens an interactive dry-run view of enabled LambdaTest
+pools. Use the arrow keys to select a pool, `w` to manually wake it, `r` to
+refresh, Page Up/Down to scroll, `e` to submit automatically eligible batches,
+or `q` / Ctrl-C to quit. Manual wake ignores recent activity but still skips
+pools with pending or claimed tasks. Refresh to see the state and worker ID of
+tasks submitted in this session. The view refreshes automatically every five
+minutes; use `--refresh-seconds` to change the interval. Automatic refresh never
+submits tasks. Mozilla LDAP client IDs supply the task owner
+email automatically; use `--owner EMAIL` to override it or for other clients. Use `--no-tui`
+for a plain report, and `--pool a55-alpha` to inspect one project. The command reads
+`~/.tc_token` by default; `--tc-token PATH` selects another credentials file.
+The default pool and phone activity cutoffs are four days and 18 hours; override
+them with `--pool-idle-days` and `--phone-idle-hours`.
+
+`--execute` submits one `sleep 60` task per configured phone in
+a fully idle pool. It skips pools with pending or claimed tasks, including
+previous wake-up tasks. This is a one-shot command: it does not yet monitor
+coverage or retain cooldown state between invocations. List APIs are approximate,
+so simultaneous invocations could create duplicate batches.
+
+### Wake-up client credentials and scopes
+
+The mld wake-up scheduler uses a dedicated client for all wake-up reads and
+submissions. Store its credentials in the private deployment environment
+file in 1Password, using these variables:
+
+```sh
+export WAKEUP_TC_CLIENT_ID='project/autophone/...'
+export WAKEUP_TC_ACCESS_TOKEN='...'
+```
+
+`mld-wakeup` uses these variables when set, falls back to `~/.tc_token`, and
+accepts `--tc-token` to select a credentials file explicitly. Both variables are
+required for mld's wake-up scheduler, including log-only mode.
+
+Set `global.wakeup_mode` to `disabled` (the default), `log-only`, or `submit`.
+The scheduler checks every 30 minutes but waits one hour after mld starts before
+submitting any tasks. It handles fully idle pools only and spaces pool batch
+starts at least five minutes apart. It rechecks each pool before starting its
+batch; an outstanding or failed batch in one pool does not block other pools.
+An incomplete batch logs a warning, and a batch that reached no workers is
+cooled down for 18 hours. These timers and batch tracking are in memory and reset
+when mld restarts. Debug mode always uses log-only behavior.
+
+The current wake-up task uses lowest priority, project `none`, scheduler `-`,
+no routes, and no task scopes. The following scopes cover the current queue
+and worker lookups, task status, and task creation for the LambdaTest queues:
+
+```text
+worker-manager:list-workers:proj-autophone/gecko-t-lambda-*
+queue:get-task-queue:proj-autophone/gecko-t-lambda-*
+queue:pending-list:proj-autophone/gecko-t-lambda-*
+queue:claimed-list:proj-autophone/gecko-t-lambda-*
+queue:status:*
+queue:create-task:lowest:proj-autophone/gecko-t-lambda-*
+queue:create-task:project:none
+queue:scheduler-id:-
+```
+
+The wildcard can be replaced with explicit worker types to restrict the
+client further. Task IDs are generated at submission, so task-status access
+uses `queue:status:*`. Confirm the effective scopes on the deployed Firefox CI
+client before enabling submissions. A failed lookup prevents submission for
+that pool.
